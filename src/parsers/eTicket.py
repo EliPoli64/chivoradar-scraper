@@ -6,6 +6,7 @@ from bs4 import BeautifulSoup, Tag
 import httpx
 from src.parsers.geocoding import checkGeocoding
 from src.parsers.categorias import esCategoriaUtil, esEventoExcluido, inferirCategoria
+from src.parsers.texto import direccionDesdeEvento, htmlATexto
 from src.venues import searchAndUpsertVenue
 from src.events import upsertEvento
 from src.models import Evento, TierPrecio, Venue
@@ -75,14 +76,28 @@ def esperarPaginaCompleta(driver, timeout=30):
     return BeautifulSoup(driver.page_source, 'lxml')
 
 def extraerPrecios(precioTexto: str) -> float:
-    precioLimpio = re.sub(r'[^\d.,]', '', precioTexto)
-    precioLimpio = precioLimpio.replace(',', '.')
-    
-    if '.' in precioLimpio and len(precioLimpio.split('.')[-1]) == 3:
-        precioLimpio = precioLimpio.replace('.', '')
-    
+    """Parse a localized price ("¢85.000", "$250.00", "6.000,50") to float."""
+    texto = re.sub(r'[^\d.,]', '', precioTexto or '')
+    if not texto:
+        return 0.0
+
+    if ',' in texto and '.' in texto:
+        # Both separators: the rightmost one is the decimal separator.
+        if texto.rfind(',') > texto.rfind('.'):
+            texto = texto.replace('.', '').replace(',', '.')
+        else:
+            texto = texto.replace(',', '')
+    elif ',' in texto or '.' in texto:
+        separador = ',' if ',' in texto else '.'
+        partes = texto.split(separador)
+        # "62.636" / "1.234.567" are thousands; "250.00" / "12,5" are decimals.
+        if len(partes) >= 2 and len(partes[0]) <= 3 and len(partes[-1]) == 3:
+            texto = texto.replace(separador, '')
+        else:
+            texto = texto.replace(separador, '.')
+
     try:
-        return float(precioLimpio)
+        return float(texto)
     except ValueError:
         return 0.0
 
@@ -136,9 +151,8 @@ def extraerTiersDesdeDom(info: Tag) -> list[dict[str, Optional[float]]]:
             })
     return tiers
 
-def extraerTiersDesdeJsonLd(soup: BeautifulSoup) -> list[dict[str, Optional[float]]]:
-    """Fallback: parse the Event JSON-LD offers[] (zone=`name`, tier=`description`)."""
-    tiers = []
+def extraerEventoJsonLd(soup: BeautifulSoup) -> dict:
+    """Return the schema.org Event embedded in the page, if any."""
     for script in soup.select("script[type='application/ld+json']"):
         try:
             data = json.loads(script.get_text())
@@ -146,29 +160,75 @@ def extraerTiersDesdeJsonLd(soup: BeautifulSoup) -> list[dict[str, Optional[floa
             continue
         items = data if isinstance(data, list) else [data]
         for item in items:
-            if not isinstance(item, dict) or item.get("@type") != "Event":
-                continue
-            offers = item.get("offers")
-            if not isinstance(offers, list):
-                continue
-            for offer in offers:
-                if not isinstance(offer, dict):
-                    continue
-                try:
-                    precio = float(offer.get("price"))
-                except (TypeError, ValueError):
-                    continue
-                if precio <= 0:
-                    continue
-                tiers.append({
-                    "zona": offer.get("name", ""),
-                    "nombre": offer.get("description", ""),
-                    "precio": precio,
-                    "precioBase": None,
-                    "cargo": None,
-                })
-            if tiers:
-                return tiers
+            if isinstance(item, dict) and item.get("@type") == "Event":
+                return item
+    return {}
+
+def extraerFechaJsonLd(evento: dict) -> Optional[datetime]:
+    inicio = evento.get("startDate")
+    if not inicio:
+        return None
+    try:
+        return datetime.fromisoformat(inicio).replace(tzinfo=None)
+    except ValueError:
+        return None
+
+def extraerUbicacionJsonLd(evento: dict) -> Tuple[str, str]:
+    """Return (venue name, full address) from the Event JSON-LD location."""
+    ubicacion = evento.get("location") or {}
+    nombre = (ubicacion.get("name") or "").strip()
+    direccion = direccionDesdeEvento(evento) or ""
+    return nombre, direccion
+
+def extraerCoordenadasJsonLd(evento: dict) -> Tuple[Optional[float], Optional[float]]:
+    """Return (latitud, longitud) from the Event JSON-LD location geo, if present."""
+    geo = (evento.get("location") or {}).get("geo") or {}
+    try:
+        return float(geo.get("latitude")), float(geo.get("longitude"))
+    except (TypeError, ValueError):
+        return None, None
+
+def extraerDescripcionEticket(soup: BeautifulSoup) -> str:
+    """Full "Información adicional del espectáculo" block of the event page."""
+    for cabecera in soup.select("#contenedor_principal div.font16.boldear800.borde_artista"):
+        textoCabecera = cabecera.get_text(" ", strip=True).lower()
+        if "informaci" in textoCabecera and "adicional" in textoCabecera:
+            hermano = cabecera.find_next_sibling("div")
+            if hermano:
+                texto = htmlATexto(hermano)
+                if texto:
+                    return texto
+
+    # Fallback: the description is the longest free-text block in the main container.
+    candidatos = [
+        htmlATexto(elemento)
+        for elemento in soup.select("#contenedor_principal div.font14[align='left']")
+    ]
+    candidatos = [texto for texto in candidatos if texto and "los mapas reflejan" not in texto.lower()]
+    if candidatos:
+        return max(candidatos, key=len)
+    return ""
+
+def extraerTiersDesdeJsonLd(soup: BeautifulSoup) -> list[dict[str, Optional[float]]]:
+    """Fallback: parse the Event JSON-LD offers[] (zone=`name`, tier=`description`)."""
+    tiers = []
+    evento = extraerEventoJsonLd(soup)
+    for offer in evento.get("offers") or []:
+        if not isinstance(offer, dict):
+            continue
+        try:
+            precio = float(offer.get("price"))
+        except (TypeError, ValueError):
+            continue
+        if precio <= 0:
+            continue
+        tiers.append({
+            "zona": offer.get("name", ""),
+            "nombre": offer.get("description", ""),
+            "precio": precio,
+            "precioBase": None,
+            "cargo": None,
+        })
     return tiers
 
 def extraerTiersEticket(soup: BeautifulSoup) -> list[dict[str, Optional[float]]]:
@@ -192,19 +252,6 @@ async def verificarUbicacionEnDB(venueId: Optional[ObjectId]) -> Tuple[bool, Opt
     
     return hasLocation, venue
 
-def extraerTextoDescripcion(descElement) -> str:
-    bloques = [el for el in descElement.children if isinstance(el, Tag)]
-    if not bloques:
-        return " ".join(descElement.get_text(" ", strip=True).split())
-
-    partes = []
-    for bloque in bloques:
-        texto = " ".join(bloque.get_text(" ", strip=True).split())
-        if texto:
-            partes.append(texto)
-    return "\n".join(partes)
-
-
 async def extraerEventoEticket(links: dict[str, list[str]]) -> tuple[list[Evento], list[TierPrecio]]:
     eventosGuardados: list[Evento] = []
     tiersGuardados: list[TierPrecio] = []
@@ -224,27 +271,32 @@ async def extraerEventoEticket(links: dict[str, list[str]]) -> tuple[list[Evento
             try:
                 driver.get(link)
                 soup = esperarPaginaCompleta(driver, timeout=30)
+                eventoJsonLd = extraerEventoJsonLd(soup)
 
-                resultadosUbicacion = [
-                    el.get_text(strip=True)
-                    for el in soup.select(".font16.mayusculas_primera div")
-                    if el.get_text(strip=True)
-                ]
-
-                venueNombre = ""
-                venueDireccion = ""
-                if resultadosUbicacion:
-                    venueNombre = resultadosUbicacion[0] if len(resultadosUbicacion) > 0 else ""
-                    venueDireccion = resultadosUbicacion[1] if len(resultadosUbicacion) > 1 else ""
+                venueNombre, venueDireccion = extraerUbicacionJsonLd(eventoJsonLd)
+                if not venueNombre or not venueDireccion:
+                    resultadosUbicacion = [
+                        el.get_text(strip=True)
+                        for el in soup.select(".font16.mayusculas_primera div")
+                        if el.get_text(strip=True)
+                    ]
+                    if resultadosUbicacion:
+                        if not venueNombre:
+                            venueNombre = resultadosUbicacion[0]
+                        if not venueDireccion and len(resultadosUbicacion) > 1:
+                            venueDireccion = ", ".join(resultadosUbicacion[1:])
 
                 print(f"  Venue: {venueNombre}")
                 print(f"  Address: {venueDireccion}")
 
                 venue = None
                 if venueNombre:
+                    latitud, longitud = extraerCoordenadasJsonLd(eventoJsonLd)
                     venue = await searchAndUpsertVenue(
                         nombre=venueNombre,
-                        direccion=venueDireccion if venueDireccion else None
+                        direccion=venueDireccion if venueDireccion else None,
+                        latitud=latitud,
+                        longitud=longitud,
                     )
                     
                     hasLocation, venueObj = await verificarUbicacionEnDB(venue.id)
@@ -254,37 +306,47 @@ async def extraerEventoEticket(links: dict[str, list[str]]) -> tuple[list[Evento
                     else:
                         print(f"  Venue missing location coordinates")
 
-                tituloElements = [
-                    el.get_text(strip=True) 
-                    for el in soup.select("div.font22.boldear800")
-                ]
-                titulo = tituloElements[1] if len(tituloElements) > 1 else ""
-                
+                titulo = (eventoJsonLd.get("name") or "").strip()
+                if not titulo:
+                    tituloElements = [
+                        el.get_text(strip=True)
+                        for el in soup.select("div.font22.boldear800")
+                    ]
+                    if len(tituloElements) > 1:
+                        titulo = tituloElements[1]
+                    elif tituloElements:
+                        titulo = tituloElements[0]
+
                 if not titulo:
                     print(f"  No title found, skipping...")
                     continue
-                
+
                 print(f"  Title: {titulo}")
 
-                fechaEvento = soup.select_one(".font16.boldear600.borde_artista")
-                eventDate = None
-                if fechaEvento:
-                    fechaEvento = fechaEvento.get_text(separator=", ", strip=True)
-                    parts = fechaEvento.split(", ")
-                    if len(parts) >= 3:
-                        eventDate = dateparser.parse(f"{parts[1]}, {parts[2][:-3]}")
-                
+                eventDate = extraerFechaJsonLd(eventoJsonLd)
+                if not eventDate:
+                    fechaEvento = soup.select_one(".font16.boldear600.borde_artista")
+                    if fechaEvento:
+                        fechaTexto = fechaEvento.get_text(separator=", ", strip=True).replace("HRS", "").strip()
+                        eventDate = dateparser.parse(fechaTexto, languages=["es", "en"])
+
                 if eventDate:
                     print(f"  Date: {eventDate.strftime('%Y-%m-%d %H:%M')}")
                 else:
                     print(f"  No date found, using current date")
                     eventDate = datetime.now()
 
-                urlImagen = None
-                imgElement = soup.select_one("img[src*='imgeventos'], img[data-src*='imgeventos'], img[src*='imgEventos'], img[data-src*='imgEventos'], img[src*='cdn.eticket.cr/imagenes'], img[data-src*='cdn.eticket.cr/imagenes']")
-                if imgElement:
-                    urlImagen = imgElement.get("data-src") or imgElement.get("src")
-                
+                urlImagen = eventoJsonLd.get("image")
+                if isinstance(urlImagen, list):
+                    urlImagen = urlImagen[0] if urlImagen else None
+                if urlImagen and not urlImagen.startswith("http"):
+                    urlImagen = f"https://www.eticket.cr/{urlImagen}"
+
+                if not urlImagen:
+                    imgElement = soup.select_one("img[src*='imgeventos'], img[data-src*='imgeventos'], img[src*='imgEventos'], img[data-src*='imgEventos'], img[src*='cdn.eticket.cr/imagenes'], img[data-src*='cdn.eticket.cr/imagenes']")
+                    if imgElement:
+                        urlImagen = imgElement.get("data-src") or imgElement.get("src")
+
                 if not urlImagen:
                     imgSelectors = [
                         "img[src*='evento']",
@@ -300,24 +362,13 @@ async def extraerEventoEticket(links: dict[str, list[str]]) -> tuple[list[Evento
                             urlImagen = imgElement.get("data-src") or imgElement.get("src")
                             if urlImagen:
                                 break
-                
+
                 if urlImagen and not urlImagen.startswith("http"):
                     urlImagen = f"https://www.eticket.cr/{urlImagen}"
 
-                descripcion = ""
-                descSelectors = [
-                    ".descripcion",
-                    ".description",
-                    ".event-description",
-                    "div.font16"
-                ]
-                
-                for selector in descSelectors:
-                    descElement = soup.select_one(selector)
-                    if descElement:
-                        descripcion = extraerTextoDescripcion(descElement)
-                        if descripcion:
-                            break
+                descripcion = extraerDescripcionEticket(soup)
+                if not descripcion:
+                    descripcion = (eventoJsonLd.get("description") or "").strip()
 
                 if not esCategoriaUtil(categoria):
                     categoria = inferirCategoria({"name": titulo, "description": descripcion})

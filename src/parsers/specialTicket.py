@@ -8,6 +8,7 @@ from dotenv import load_dotenv
 from src.database import connectDb
 from src.models import Evento, TierPrecio, Venue
 from src.parsers.categorias import esCategoriaUtil, esEventoExcluido, inferirCategoria
+from src.parsers.texto import componerDireccion, htmlATexto
 from src.events import upsertEvento
 from src.venues import searchAndUpsertVenue
 
@@ -66,6 +67,27 @@ def obtenerDetalleEvento(eventId: int) -> dict:
     resp = httpx.get(url, timeout=30)
     resp.raise_for_status()
     return resp.json()
+
+
+def extraerDescripcion(evento: dict) -> Optional[str]:
+    """Join the event's "Acerca de" text and its relevant information block."""
+    partes: list[str] = []
+    for campo in ("eventDetail", "eventRelevantInfo"):
+        texto = htmlATexto(evento.get(campo))
+        if texto and texto not in partes:
+            partes.append(texto)
+    return "\n".join(partes) or None
+
+
+def normalizarImagen(valor) -> Optional[str]:
+    if not valor:
+        return None
+    valor = str(valor).strip()
+    if not valor:
+        return None
+    if valor.startswith("http"):
+        return valor
+    return f"https://cdn.specialticket.net/static/{valor.lstrip('/')}"
 
 
 def extraerTiersDeDetalle(detalle: dict) -> list[dict[str, Optional[float]]]:
@@ -138,22 +160,30 @@ async def extraerEventoSpecialTicket(eventosApi: list[dict]) -> tuple[list[Event
             print("  Invalid startDateTime, skipping...")
             continue
 
-        venue = None
-        venueNombre = (ev.get("venueName") or "").strip()
-        if venueNombre:
-            direccionPartes = [ev.get("city"), ev.get("state"), ev.get("country")]
-            venueDireccion = ", ".join(p for p in direccionPartes if p) or None
-            venue = await searchAndUpsertVenue(nombre=venueNombre, direccion=venueDireccion)
-
-        descripcion = (ev.get("eventDetail") or "").strip() or None
-        urlImagen = ev.get("imageName") or None
-
         try:
             detalle = obtenerDetalleEvento(ev["id"])
             foundTiers = extraerTiersDeDetalle(detalle)
+            eventoDetalle = (detalle.get("eventList") or [{}])[0]
         except Exception as e:
             print(f"  Error loading event detail: {str(e)}")
             foundTiers = []
+            eventoDetalle = {}
+
+        venue = None
+        venueNombre = (ev.get("venueName") or eventoDetalle.get("venueName") or "").strip()
+        if venueNombre:
+            baseDireccion = componerDireccion([
+                eventoDetalle.get("city") or ev.get("city"),
+                eventoDetalle.get("state") or ev.get("state"),
+            ])
+            venueDireccion = componerDireccion([
+                baseDireccion,
+                eventoDetalle.get("country") or ev.get("country"),
+            ]) if baseDireccion else None
+            venue = await searchAndUpsertVenue(nombre=venueNombre, direccion=venueDireccion)
+
+        descripcion = extraerDescripcion(eventoDetalle or ev)
+        urlImagen = normalizarImagen(eventoDetalle.get("imageName") or ev.get("imageName"))
 
         evento, created = await upsertEvento(
             titulo=titulo,

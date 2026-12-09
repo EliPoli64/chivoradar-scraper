@@ -6,6 +6,8 @@ from src.parsers.geocoding import checkGeocoding
 async def searchAndUpsertVenue(
     nombre: str,
     direccion: Optional[str] = None,
+    latitud: Optional[float] = None,
+    longitud: Optional[float] = None,
 ) -> Venue:
     existingVenue = await encontrarVenue(nombre)
     
@@ -16,6 +18,15 @@ async def searchAndUpsertVenue(
             existingVenue.direccion = direccion
             updated = True
             print(f"Updated address for: {existingVenue.nombre}")
+
+        tieneUbicacion = existingVenue.ubicacion is not None and existingVenue.ubicacion.get("coordinates")
+        if not tieneUbicacion and latitud is not None and longitud is not None:
+            existingVenue.ubicacion = {
+                "type": "Point",
+                "coordinates": [longitud, latitud],
+            }
+            updated = True
+            print(f"Updated location for: {existingVenue.nombre}")
         
         if updated:
             await existingVenue.save()
@@ -24,22 +35,24 @@ async def searchAndUpsertVenue(
         return existingVenue
 
     print(f"Venue not found in DB: {nombre}")
-    print(f"Getting coordinates via geocoding...")
     
-    # intentar obtener coordenadas
-    lat, lng = await checkGeocoding(nombre, direccion)
-    
-    if lat != 0.0 or lng != 0.0:
-        print(f"Got coordinates: ({lat}, {lng})")
-    else:
-        print(f"Could not get coordinates, creating venue without location")
+    if latitud is None or longitud is None:
+        print(f"Getting coordinates via geocoding...")
+        lat, lng = await checkGeocoding(nombre, direccion)
+        latitud = lat if lat != 0.0 else None
+        longitud = lng if lng != 0.0 else None
+
+        if latitud is not None and longitud is not None:
+            print(f"Got coordinates: ({latitud}, {longitud})")
+        else:
+            print(f"Could not get coordinates, creating venue without location")
     
     # crear nueva
     newVenue = await createVenue(
         nombre=nombre,
         direccion=direccion,
-        latitud=lat if lat != 0.0 else None,
-        longitud=lng if lng != 0.0 else None
+        latitud=latitud,
+        longitud=longitud
     )
     
     print(f"Created new venue: {newVenue.nombre} (ID: {newVenue.id})")

@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from src.database import connectDb
 from src.models import Evento, TierPrecio, Venue
 from src.parsers.categorias import esEventoExcluido, inferirCategoria
+from src.parsers.texto import direccionDesdeEvento, htmlATexto
 from src.events import upsertEvento
 from src.venues import searchAndUpsertVenue
 
@@ -87,6 +88,23 @@ def limpiarHtml(texto) -> Optional[str]:
     sinTags = re.sub(r"<[^>]+>", " ", texto)
     limpio = " ".join(sinTags.split()).strip()
     return limpio or None
+
+
+def extraerDescripcionPagina(soup: BeautifulSoup) -> Optional[str]:
+    """Full event description from the detail page (JSON-LD truncates it with "...")."""
+    bloque = soup.select_one(".markdown-description")
+    if not bloque:
+        return None
+    return htmlATexto(bloque) or None
+
+
+def extraerImagen(evento: dict) -> Optional[str]:
+    imagen = evento.get("image")
+    if isinstance(imagen, list):
+        imagen = imagen[0] if imagen else None
+    if not imagen:
+        return None
+    return str(imagen).strip() or None
 
 
 def monedaEventoJsonLd(evento: dict) -> Optional[str]:
@@ -195,16 +213,27 @@ async def extraerEventoStarTicket(eventosJsonLd: list[dict], client: httpx.Clien
             print("  Invalid startDate, skipping...")
             continue
 
+        descripcion = None
+        try:
+            resp = client.get(link, headers={"Referer": SITE_URL})
+            resp.raise_for_status()
+            descripcion = extraerDescripcionPagina(BeautifulSoup(resp.text, "lxml"))
+        except Exception as e:
+            print(f"  Error loading event page: {str(e)}")
+        if not descripcion:
+            # JSON-LD descriptions are cut off with "..." but are better than nothing.
+            descripcion = (ev.get("description") or "").strip() or None
+
+        datosEvento = {**ev, "description": descripcion}
+
         ubicacion = ev.get("location") or {}
         venueNombre = (ubicacion.get("name") or "").strip()
         venue = None
         if venueNombre:
-            direccionParte = (ubicacion.get("address") or {}).get("streetAddress") or ""
-            venue = await searchAndUpsertVenue(nombre=venueNombre, direccion=direccionParte or None)
+            venueDireccion = direccionDesdeEvento(ev)
+            venue = await searchAndUpsertVenue(nombre=venueNombre, direccion=venueDireccion)
 
-        imagen = ev.get("image") or []
-        urlImagen = imagen[0] if imagen else None
-        descripcion = (ev.get("description") or "").strip() or None
+        urlImagen = extraerImagen(ev)
 
         foundTiers = []
         try:
@@ -216,7 +245,7 @@ async def extraerEventoStarTicket(eventosJsonLd: list[dict], client: httpx.Clien
 
         evento, created = await upsertEvento(
             titulo=titulo,
-            categoria=inferirCategoria(ev),
+            categoria=inferirCategoria(datosEvento),
             urlImagen=urlImagen,
             ubicacion=venue.id if venue else None,
             fechaHora=eventDate,
