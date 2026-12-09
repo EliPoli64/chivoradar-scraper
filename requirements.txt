@@ -1,4 +1,4 @@
-motor>=3.0
+pymongo>=4.9
 beanie>=1.0
 httpx
 beautifulsoup4
